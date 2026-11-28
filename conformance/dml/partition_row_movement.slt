@@ -1,0 +1,222 @@
+# UPDATE of a partitioned table that moves rows between partitions: RETURNING rows come in
+# scan order (moved or not), a moved row is stored in its new partition when it is reached (so
+# later scans list it before that partition's own updated rows), and the scan of a later
+# partition does not see the rows moved into it (#186).
+# Queries without ORDER BY are deliberate: the order rows come back in is what is checked.
+
+statement ok
+CREATE TABLE t (k int, v text) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (11, 'd'), (12, 'e')
+
+query
+UPDATE t SET k = CASE k WHEN 2 THEN 15 WHEN 12 THEN 5 ELSE k END, v = v || '!' RETURNING k, v, tableoid::regclass
+----
+k:int4 | v:text | tableoid:regclass
+1 | a! | t1
+15 | b! | t2
+3 | c! | t1
+11 | d! | t2
+5 | e! | t1
+
+query
+SELECT k, v, tableoid::regclass FROM t
+----
+k:int4 | v:text | tableoid:regclass
+1 | a! | t1
+3 | c! | t1
+5 | e! | t1
+15 | b! | t2
+11 | d! | t2
+
+# Every row moves forward: the rows moved into t2 are not updated a second time.
+query
+UPDATE t SET k = k + 10 WHERE k < 10 RETURNING k, v, tableoid::regclass
+----
+k:int4 | v:text | tableoid:regclass
+11 | a! | t2
+13 | c! | t2
+15 | e! | t2
+
+query
+SELECT k, v, tableoid::regclass FROM t
+----
+k:int4 | v:text | tableoid:regclass
+15 | b! | t2
+11 | d! | t2
+11 | a! | t2
+13 | c! | t2
+15 | e! | t2
+
+query
+UPDATE t SET k = k - 10 WHERE k IN (11, 13, 15) RETURNING old.k AS was, new.k, tableoid::regclass
+----
+was:int4 | k:int4 | tableoid:regclass
+15 | 5 | t1
+11 | 1 | t1
+11 | 1 | t1
+13 | 3 | t1
+15 | 5 | t1
+
+query
+SELECT k, v, tableoid::regclass FROM t
+----
+k:int4 | v:text | tableoid:regclass
+5 | b! | t1
+1 | d! | t1
+1 | a! | t1
+3 | c! | t1
+5 | e! | t1
+
+# Sub-partitions and a default partition.
+statement ok
+CREATE TABLE m (a int, b int) PARTITION BY RANGE (a)
+
+statement ok
+CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY LIST (b)
+
+statement ok
+CREATE TABLE m1x PARTITION OF m1 FOR VALUES IN (1)
+
+statement ok
+CREATE TABLE m1y PARTITION OF m1 FOR VALUES IN (2)
+
+statement ok
+CREATE TABLE md PARTITION OF m DEFAULT
+
+statement ok
+INSERT INTO m VALUES (1, 1), (2, 2), (3, 1), (4, 2), (50, 1)
+
+query
+UPDATE m SET b = 3 - b WHERE a < 4 RETURNING *, tableoid::regclass
+----
+a:int4 | b:int4 | tableoid:regclass
+1 | 2 | m1y
+3 | 2 | m1y
+2 | 1 | m1x
+
+query
+SELECT *, tableoid::regclass FROM m
+----
+a:int4 | b:int4 | tableoid:regclass
+2 | 1 | m1x
+4 | 2 | m1y
+1 | 2 | m1y
+3 | 2 | m1y
+50 | 1 | md
+
+query
+UPDATE m SET a = a + 100 WHERE a IN (1, 4) RETURNING *, tableoid::regclass
+----
+a:int4 | b:int4 | tableoid:regclass
+104 | 2 | md
+101 | 2 | md
+
+query
+SELECT *, tableoid::regclass FROM m
+----
+a:int4 | b:int4 | tableoid:regclass
+2 | 1 | m1x
+3 | 2 | m1y
+50 | 1 | md
+104 | 2 | md
+101 | 2 | md
+
+query
+UPDATE m1 SET b = 3 - b RETURNING *, tableoid::regclass
+----
+a:int4 | b:int4 | tableoid:regclass
+2 | 2 | m1y
+3 | 1 | m1x
+
+query
+SELECT *, tableoid::regclass FROM m
+----
+a:int4 | b:int4 | tableoid:regclass
+3 | 1 | m1x
+2 | 2 | m1y
+50 | 1 | md
+104 | 2 | md
+101 | 2 | md
+
+statement ok
+CREATE TABLE d (k int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE d1 PARTITION OF d FOR VALUES IN (1, 2)
+
+statement ok
+CREATE TABLE dd PARTITION OF d DEFAULT
+
+statement ok
+INSERT INTO d VALUES (1), (2), (7)
+
+query
+UPDATE d SET k = k + 1 RETURNING k, tableoid::regclass
+----
+k:int4 | tableoid:regclass
+2 | d1
+3 | dd
+8 | dd
+
+query
+SELECT k, tableoid::regclass FROM d
+----
+k:int4 | tableoid:regclass
+2 | d1
+3 | dd
+8 | dd
+
+# A unique key a moved row clashes with in its new partition is checked when it arrives.
+statement ok
+CREATE TABLE w (k int UNIQUE, j int) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE w1 PARTITION OF w FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE w2 PARTITION OF w FOR VALUES FROM (10) TO (20)
+
+statement ok
+INSERT INTO w VALUES (1, 1), (11, 2)
+
+statement error 23505 duplicate key value violates unique constraint "w2_k_key"
+UPDATE w SET k = CASE k WHEN 1 THEN 11 ELSE 15 END
+
+# DROP SCHEMA ... CASCADE lists the partitioned tables, not their partitions (#186).
+statement ok
+CREATE SCHEMA ds
+
+statement ok
+CREATE TABLE ds.p (k int) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE ds.p1 PARTITION OF ds.p FOR VALUES FROM (0) TO (10)
+
+statement ok
+CREATE TABLE ds.p2 PARTITION OF ds.p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k)
+
+statement ok
+CREATE TABLE ds.p2a PARTITION OF ds.p2 FOR VALUES FROM (10) TO (15)
+
+statement ok
+CREATE TABLE ds.b (k int) PARTITION BY LIST (k)
+
+statement ok
+CREATE TABLE ds.b1 PARTITION OF ds.b FOR VALUES IN (1)
+
+statement ok
+DROP SCHEMA ds CASCADE
+
+query
+SELECT count(*) FROM pg_class WHERE relname IN ('p', 'p1', 'p2', 'p2a', 'b', 'b1') AND relnamespace::regnamespace::text = 'ds'
+----
+count:int8
+0

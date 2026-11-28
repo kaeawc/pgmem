@@ -275,6 +275,12 @@ impl Database {
         self.next_row_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// The id the next inserted row (or row version) gets: every row stored from now on has
+    /// an id at least this large.
+    pub fn next_row_id(&self) -> RowId {
+        self.next_row_id.load(Ordering::Relaxed)
+    }
+
     /// Starts a transaction. Nothing is snapshotted until the first statement.
     pub fn begin(self: &Arc<Self>, isolation: Isolation) -> Txn {
         let base = self.current();

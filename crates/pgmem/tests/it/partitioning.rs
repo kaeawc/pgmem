@@ -1273,3 +1273,110 @@ fn partition_inherited_columns_and_constraints_are_protected() {
     c.batch_execute("ALTER TABLE p DETACH PARTITION c; ALTER TABLE c DROP COLUMN bb; ALTER TABLE c DROP CONSTRAINT c_fk")
         .expect("detached");
 }
+
+/// p (range k: p1 [0, 10), p2 [10, 20)) holding 1 a, 2 b, 3 c, 11 d, 12 e.
+fn moving_schema(c: &mut postgres::Client) {
+    c.batch_execute(
+        "CREATE TABLE p (k int, v text) PARTITION BY RANGE (k);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20);
+         INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (11, 'd'), (12, 'e')",
+    )
+    .expect("schema");
+}
+
+#[test]
+fn update_returns_moved_rows_in_scan_order() {
+    let (_db, mut c) = setup();
+    moving_schema(&mut c);
+    // 2 moves to p2 and 12 to p1: each comes back where the scan reached it (#186).
+    assert_eq!(
+        rows(
+            &mut c,
+            "UPDATE p SET k = CASE k WHEN 2 THEN 15 WHEN 12 THEN 5 ELSE k END, v = v || '!'
+             RETURNING k::text, v, tableoid::regclass::text"
+        ),
+        [["1", "a!", "p1"], ["15", "b!", "p2"], ["3", "c!", "p1"], ["11", "d!", "p2"], ["5", "e!", "p1"]]
+    );
+    // A moved row is stored in its new partition when the scan reaches it: 15 entered p2
+    // before p2's own rows were rewritten.
+    assert_eq!(
+        rows(&mut c, "SELECT k::text, tableoid::regclass::text FROM p"),
+        [["1", "p1"], ["3", "p1"], ["5", "p1"], ["15", "p2"], ["11", "p2"]]
+    );
+    // The scan of p2 does not see the rows moved into it.
+    assert_eq!(
+        rows(&mut c, "UPDATE p SET k = k + 10 WHERE k < 10 RETURNING k::text, tableoid::regclass::text"),
+        [["11", "p2"], ["13", "p2"], ["15", "p2"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT string_agg(k::text, ',') FROM p"), [["15,11,11,13,15"]]);
+}
+
+#[test]
+fn update_moves_rows_through_sub_and_default_partitions() {
+    let (_db, mut c) = setup();
+    c.batch_execute(
+        "CREATE TABLE m (a int, b int) PARTITION BY RANGE (a);
+         CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY LIST (b);
+         CREATE TABLE m1x PARTITION OF m1 FOR VALUES IN (1);
+         CREATE TABLE m1y PARTITION OF m1 FOR VALUES IN (2);
+         CREATE TABLE md PARTITION OF m DEFAULT;
+         INSERT INTO m VALUES (1, 1), (2, 2), (3, 1), (4, 2), (50, 1)",
+    )
+    .expect("schema");
+    let all = "SELECT a::text, b::text, tableoid::regclass::text FROM m";
+    assert_eq!(
+        rows(&mut c, "UPDATE m SET b = 3 - b WHERE a < 4 RETURNING a::text, b::text, tableoid::regclass::text"),
+        [["1", "2", "m1y"], ["3", "2", "m1y"], ["2", "1", "m1x"]]
+    );
+    assert_eq!(rows(&mut c, all), [["2", "1", "m1x"], ["4", "2", "m1y"], ["1", "2", "m1y"], ["3", "2", "m1y"], ["50", "1", "md"]]);
+    // Into the default partition, scanned last: moved rows are not seen there again.
+    assert_eq!(
+        rows(&mut c, "UPDATE m SET a = a + 100 WHERE a IN (1, 4, 50) RETURNING a::text, tableoid::regclass::text"),
+        [["104", "md"], ["101", "md"], ["150", "md"]]
+    );
+    assert_eq!(rows(&mut c, all), [["2", "1", "m1x"], ["3", "2", "m1y"], ["104", "2", "md"], ["101", "2", "md"], ["150", "1", "md"]]);
+    // An UPDATE of the sub-partitioned table moves rows between its own partitions.
+    assert_eq!(
+        rows(&mut c, "UPDATE m1 SET b = 3 - b RETURNING a::text, b::text, tableoid::regclass::text"),
+        [["2", "2", "m1y"], ["3", "1", "m1x"]]
+    );
+    assert_eq!(rows(&mut c, "SELECT string_agg(a::text, ',') FROM m"), [["3,2,104,101,150"]]);
+    // A moved row's unique key is checked when it arrives.
+    c.batch_execute(
+        "CREATE TABLE w (k int UNIQUE) PARTITION BY RANGE (k);
+         CREATE TABLE w1 PARTITION OF w FOR VALUES FROM (0) TO (10);
+         CREATE TABLE w2 PARTITION OF w FOR VALUES FROM (10) TO (20);
+         INSERT INTO w VALUES (1), (11)",
+    )
+    .expect("w");
+    let e = expect_code(c.batch_execute("UPDATE w SET k = CASE k WHEN 1 THEN 11 ELSE 15 END"), "23505");
+    assert_eq!(message(&e), "duplicate key value violates unique constraint \"w2_k_key\"");
+}
+
+#[test]
+fn drop_schema_cascade_lists_partitioned_tables_not_partitions() {
+    let (db, mut c) = setup();
+    c.batch_execute(
+        "CREATE SCHEMA dt;
+         CREATE TABLE dt.r (k int);
+         CREATE TABLE dt.a (id serial, k int) PARTITION BY RANGE (k);
+         CREATE INDEX ON dt.a (k);
+         CREATE TABLE dt.a1 PARTITION OF dt.a FOR VALUES FROM (0) TO (10);
+         CREATE TABLE dt.a2 PARTITION OF dt.a FOR VALUES FROM (10) TO (20) PARTITION BY LIST (id);
+         CREATE TABLE dt.a2x PARTITION OF dt.a2 FOR VALUES IN (1);
+         CREATE TABLE dt.b (k int PRIMARY KEY) PARTITION BY LIST (k);
+         CREATE TABLE dt.b1 PARTITION OF dt.b FOR VALUES IN (1);
+         CREATE VIEW dt.vb1 AS SELECT * FROM dt.b1",
+    )
+    .expect("schema");
+    // The partitioned tables are listed, not their partitions, indexes or owned sequences (#186).
+    let mut raw = crate::support::RawConn::connect(&db, &mut c);
+    let r = raw.query("DROP SCHEMA dt CASCADE");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(
+        r.notices,
+        ["drop cascades to 4 other objects\ndrop cascades to table dt.r\ndrop cascades to table dt.a\n\
+          drop cascades to table dt.b\ndrop cascades to view dt.vb1"]
+    );
+}

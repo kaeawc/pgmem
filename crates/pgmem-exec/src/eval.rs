@@ -31,8 +31,8 @@ pub struct StatementState {
     /// Notices raised while the statement ran (PL/pgSQL `RAISE NOTICE`, ...).
     pub notices: RefCell<Vec<crate::session::Notice>>,
     /// While an UPDATE of a partitioned table runs on its partitions: rows whose new partition
-    /// key belongs to another partition, moved afterwards.
-    pub moved_rows: RefCell<Option<Vec<MovedRow>>>,
+    /// key belongs to another partition, moved once the partition they leave is done.
+    pub moved_rows: RefCell<Option<Moves>>,
     /// The leaf partition the next INSERT / UPDATE / DELETE runs on for a statement on its
     /// partitioned table: its statement-level triggers do not fire (`triggers::routed`).
     pub routed_leaf: std::cell::Cell<Option<Oid>>,
@@ -40,6 +40,16 @@ pub struct StatementState {
     /// (`CREATE INDEX CONCURRENTLY` leaves an invalid index behind): the implicit transaction
     /// the statement ran in is committed instead of rolled back.
     pub keep_on_error: std::cell::Cell<bool>,
+}
+
+/// The row movement of an UPDATE of a partitioned table.
+#[derive(Debug)]
+pub struct Moves {
+    /// Rows with an id at least this large were stored by the UPDATE itself (moved rows, new
+    /// versions): its scans of later partitions do not see them, as Postgres' scan does not
+    /// see the statement's own changes.
+    pub horizon: pgmem_storage::RowId,
+    pub rows: Vec<MovedRow>,
 }
 
 /// A row an UPDATE of a partitioned table moves to another partition.
@@ -53,6 +63,9 @@ pub struct MovedRow {
     pub new: Row,
     /// The FROM row it was joined with (empty without FROM), for RETURNING.
     pub from: Row,
+    /// Its place among the RETURNING rows of the partition it leaves (rows are returned in
+    /// scan order, moved or not).
+    pub pos: usize,
 }
 
 impl StatementState {
