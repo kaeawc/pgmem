@@ -984,12 +984,18 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
     let set_columns: Vec<String> = plan.assignments.iter().map(|(slot, _)| table.columns[*slot].name.clone()).collect();
     let trig = Triggers::load(txn, &table, Event::Update, Some(&set_columns), env, state);
     let is_partition = txn.catalog().partition_of(table.oid).is_some();
+    let moving = is_partition && state.moved_rows.borrow().is_some();
     trig.statement(TriggerTiming::Before, &table, Event::Update, txn, env, state)?;
     let mut changes: Vec<(RowId, Row, Row)> = Vec::new();
     let mut returning_rows = Vec::new();
     {
         let ctx = EvalCtx::new(txn, params, env, state);
-        let targets = matching_rows(&table, plan.from.as_ref(), plan.filter.as_ref(), &ctx)?;
+        let mut targets = matching_rows(&table, plan.from.as_ref(), plan.filter.as_ref(), &ctx)?;
+        // On a partition of a partitioned table's UPDATE: rows that UPDATE stored itself (moved
+        // here from a partition scanned earlier) are not seen.
+        if let Some(horizon) = state.moved_rows.borrow().as_ref().map(|m| m.horizon).filter(|_| is_partition) {
+            targets.retain(|(id, _, _)| *id < horizon);
+        }
         let width = table.columns.len();
         for (id, old, combined) in targets {
             let mut new_row = old.clone();
@@ -1013,16 +1019,17 @@ pub fn exec_update(plan: &UpdatePlan, txn: &mut Txn, params: &[Value], env: &Ses
             // A row whose new partition key belongs to another partition: moved there when the
             // UPDATE came through the partitioned table, an error otherwise.
             if is_partition && !crate::partition::satisfies_constraint(ctx.txn.catalog(), &table, &new_row, &ctx)? {
-                match state.moved_rows.borrow_mut().as_mut() {
-                    Some(moved) => {
-                        // A moved row is checked like the UPDATE's other new rows.
-                        crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
-                        let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
-                        moved.push(crate::eval::MovedRow { leaf: table.oid, id, old, new: new_row, from });
-                        continue;
-                    }
-                    None => return Err(crate::partition::constraint_error(&table, &new_row)),
+                if !moving {
+                    return Err(crate::partition::constraint_error(&table, &new_row));
                 }
+                // A moved row is checked like the UPDATE's other new rows.
+                crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
+                let from = combined.iter().skip(width + system_values(table.oid, None, 0).len()).cloned().collect();
+                let pos = returning_rows.len();
+                if let Some(moved) = state.moved_rows.borrow_mut().as_mut() {
+                    moved.rows.push(crate::eval::MovedRow { leaf: table.oid, id, old, new: new_row, from, pos });
+                }
+                continue;
             }
             crate::rls::check_new_row(&plan.rls_checks, &new_row, &ctx)?;
             check_not_null(&table, &new_row)?;
